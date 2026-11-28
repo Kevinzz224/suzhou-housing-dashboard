@@ -46,6 +46,60 @@ python scripts/export_static.py --db data/housing.db --out web/data.json
 - 每次抓取写一条快照（在售数、新增数、售出数），趋势曲线即存量变化。
 - 有失败页时跳过"消失判定"，避免把"没爬到"误判为"已售"。
 
+## 🔌 MCP：查询工业园区楼盘销售
+
+给 AI 助手用的只读接口。**只查工业园区**，而且**只读本地库** `data/housing.db`。
+每日爬虫已经把住建局数据抓进来了，工具调用不会再打开住建局网站。
+
+没有默认楼盘。`project` 必填，可以是备案名、推广名或别名（例如「天熠东方」→ 天熠星湖雅苑，「绿城凤起潮鸣」→ 凤起潮鸣苑，「保利珺华赋」→ 君华雅筑）。对上多个盘时返回候选，不猜测。园区以外的区域会直接拒绝。
+
+官方 Python SDK 2.x 里 FastMCP 已改名为 `MCPServer`。依赖只在跑 MCP 时需要，每日爬虫仍是标准库。
+
+```bash
+pip install -r requirements-mcp.txt
+python scripts/mcp_server.py                         # stdio
+python scripts/mcp_server.py --transport http --host 127.0.0.1 --port 8000
+python scripts/mcp_demo.py                           # 用本地库查三个园区楼盘
+```
+
+| 工具 | 作用 |
+|---|---|
+| `search_projects` | 按名字在本地库里搜工业园区楼盘，模糊时返回备案名、推广名、地址、开发商 |
+| `list_projects` | 列出已入库的园区楼盘 |
+| `project_sales_summary` | 在售 / 已售、参考单价、近 7/30 天去化、分楼栋套数、`coverage` |
+| `project_building_breakdown` | 分楼栋、分户。`include_units=false` 只要合计 |
+| `project_sales_history` | 日期区间内的可售变化，以及上一天和最近一次抓取的对比 |
+
+`coverage` 会写明筛选。当前每日任务主要是工业园区住宅 **140–180㎡**（另有珺华赋 180㎡ 以上），所以 `complete` 为 false，**不是全户型**。没有网签、认购字段。已售 = 从可售列表消失。
+
+2026-11-28 那次每日抓取（本地库，查询时未访问住建局）：
+
+| 问法 | 备案名 | 在售 | 已售 | 跟踪套数 | 参考均价 |
+|---|---|---:|---:|---:|---:|
+| 天熠东方 | 天熠星湖雅苑 | 39 | 7 | 46 | 50896 元/㎡ |
+| 绿城凤起潮鸣 | 凤起潮鸣苑 | 68 | 11 | 79 | 57341 元/㎡ |
+| 保利珺华赋 | 君华雅筑 | 25 | 31 | 56 | 42127 元/㎡ |
+
+天熠东方地址是苏州工业园区八达街108号，开发商苏州象昊房地产开发有限公司。2/9/15 幢在这批数据里没有已售，3 幢 18 套可售、7 套已售。11-27 到 11-28 可售都是 39，没有新增消失。
+
+本机接入：
+
+```json
+{
+  "mcpServers": {
+    "suzhou-housing": {
+      "command": "python3",
+      "args": ["scripts/mcp_server.py"],
+      "cwd": "/你的路径/本仓库"
+    }
+  }
+}
+```
+
+远程地址是 `https://<主机>/mcp`。设了 `MCP_AUTH_TOKEN` 后要带 `Authorization: Bearer <令牌>`。`/health` 不鉴权。
+
+公网部署用仓库里的 `Dockerfile`（例如 Render 免费 Web Service，健康检查 `/health`）。进程只读镜像里的 `data/housing.db`，不需要能访问住建局。每日爬虫把新库提交到 `main` 之后要重新构建镜像，否则线上还是构建时那一版。挂到公网前一定要设 `MCP_AUTH_TOKEN`。
+
 ## ⚠️ 已知坑
 
 1. **苏州站没有屏蔽海外 IP**（实测 GitHub Actions 的 IP 可正常抓取；

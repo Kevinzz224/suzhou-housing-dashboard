@@ -1,0 +1,13 @@
+# Render 免费 Web Service 示例。仪表盘里 New → Blueprint 指向本文件，
+# 或按 README 手动建 Docker Web Service。MCP_AUTH_TOKEN 不要写进仓库。
+services:
+  - type: web
+    name: suzhou-housing-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MCP_HOST
+        value: 0.0.0.0
+      - key: MCP_AUTH_TOKEN
+        sync: false
