@@ -15,7 +15,7 @@ tail -4 /tmp/unit_gate.log
 
 echo
 echo "══════ 1.2/3 楼盘查询（真实库）══════"
-python -m unittest tests.test_housing_query -v > /tmp/query_gate.log 2>&1
+python -m unittest tests.test_housing_query tests.test_live_lookup -v > /tmp/query_gate.log 2>&1
 QUERY_RC=$?
 tail -4 /tmp/query_gate.log
 [ "$QUERY_RC" -eq 0 ] || { FAILED=1; echo "✗ 楼盘查询测试失败（rc=$QUERY_RC）"; tail -40 /tmp/query_gate.log; }

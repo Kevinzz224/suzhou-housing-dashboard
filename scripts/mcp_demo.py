@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""对真实 housing.db 调用四个 MCP 工具，并把结果打到标准输出。
+"""对本地 housing.db 调用 MCP 工具。不访问住建局。
 
     python scripts/mcp_demo.py
 
-退出码 0 表示天熠东方（天熠星湖雅苑）的概况、分栋和快照对比都返回了数据。
+只读本地每日抓取的库，不访问住建局。工业园区三个楼盘，没有默认盘：
+- 天熠东方（别名）
+- 绿城凤起潮鸣
+- 保利珺华赋
+
+退出码 0 表示三个楼盘都从本地库返回了套数和 coverage。
 """
 from __future__ import annotations
 
@@ -13,7 +18,6 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, ".."))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
@@ -33,71 +37,87 @@ def _text(result) -> str:
     return "\n".join(parts)
 
 
+def _show(payload: dict) -> dict:
+    """打印用的节选，避免把每一套都倒出来。"""
+    shown = dict(payload)
+    shown.pop("caveat", None)
+    buildings = shown.get("buildings")
+    if isinstance(buildings, list):
+        brief = []
+        for building in buildings:
+            item = {k: building[k] for k in building if k != "units"}
+            units = building.get("units") or []
+            if units:
+                item["units_preview"] = units[:1]
+                item["unit_count"] = len(units)
+            brief.append(item)
+        shown["buildings"] = brief
+    history = shown.get("daily")
+    if isinstance(history, list) and len(history) > 3:
+        shown["daily"] = history[-3:]
+        shown["daily_note"] = "只打印最后 3 天"
+    for key in ("sold_in_range", "newly_listed_in_range", "recent_sold"):
+        rows = shown.get(key)
+        if isinstance(rows, list) and len(rows) > 3:
+            shown[key] = rows[:3]
+            shown[key + "_omitted"] = len(rows) - 3
+    pair = shown.get("latest_vs_previous")
+    if isinstance(pair, dict):
+        for side in ("sold_between", "newly_listed_between"):
+            rows = pair.get(side)
+            if isinstance(rows, list) and len(rows) > 3:
+                pair[side] = rows[:3]
+                pair[side + "_omitted"] = len(rows) - 3
+    return shown
+
+
+async def _call(client, name, args):
+    print(f"\n## {name} {args}")
+    payload = json.loads(_text(await client.call_tool(name, args)))
+    print(json.dumps(_show(payload), ensure_ascii=False, indent=2))
+    return payload
+
+
 async def main() -> None:
     server = mcp_server.build_server(auth_token="")
-    calls = [
-        ("project_sales_summary", {}),
-        ("project_building_breakdown", {"include_units": True}),
-        ("project_sales_history", {}),
-        ("list_projects", {}),
-    ]
     async with Client(server) as client:
-        listed = await client.list_tools()
-        names = [tool.name for tool in listed.tools]
+        names = [tool.name for tool in (await client.list_tools()).tools]
         print("工具:", ", ".join(names))
-        print("=" * 60)
-        payloads = {}
-        for name, args in calls:
-            raw = _text(await client.call_tool(name, args))
-            payload = json.loads(raw)
-            payloads[name] = payload
-            print(f"\n## {name} {args or ''}")
-            if name == "project_building_breakdown":
-                shown = json.loads(raw)
-                for building in shown["buildings"]:
-                    units = building.get("units") or []
-                    building["units_preview"] = units[:2]
-                    building["units_omitted"] = max(0, len(units) - 2)
-                    del building["units"]
-                print(json.dumps(shown, ensure_ascii=False, indent=2))
-            elif name == "list_projects":
-                print(json.dumps({
-                    "count": payload["count"],
-                    "default_project": payload["default_project"],
-                    "default_display": payload["default_display"],
-                    "projects": [
-                        {
-                            "display": p["display"],
-                            "project": p["project"],
-                            "available": p["available"],
-                            "sold": p["sold"],
-                            "is_default": p["is_default"],
-                        }
-                        for p in payload["projects"]
-                        if p["is_default"] or "天熠" in (p["project"] + p["display"])
-                    ],
-                }, ensure_ascii=False, indent=2))
-            else:
-                shown = dict(payload)
-                shown.pop("scope", None)
-                if name == "project_sales_history":
-                    shown["daily"] = shown["daily"][-5:]
-                    shown["daily_note"] = "仅打印最后 5 天，完整序列在工具返回值里"
-                print(json.dumps(shown, ensure_ascii=False, indent=2))
+        tianyi = await _call(client, "project_sales_summary", {"project": "天熠东方"})
+        fengqi = await _call(client, "project_sales_summary", {"project": "绿城凤起潮鸣"})
+        junhua = await _call(client, "project_sales_summary", {"project": "保利珺华赋"})
+        await _call(client, "project_building_breakdown", {
+            "project": "天熠星湖雅苑", "include_units": False,
+        })
+        await _call(client, "project_sales_history", {"project": "天熠星湖雅苑"})
+        refused = await client.call_tool("list_projects", {"district": "吴中区"})
+        refused_text = "\n".join(
+            getattr(block, "text", "") or "" for block in (refused.content or [])
+        )
+        print("\n## list_projects 吴中区（应拒绝）")
+        print(refused_text)
+        if "只查询工业园区" not in refused_text:
+            raise SystemExit("园区以外的查询没有被拒绝")
+        await _call(client, "search_projects", {"query": "雅"})
 
-    summary = payloads["project_sales_summary"]
-    history = payloads["project_sales_history"]
-    buildings = payloads["project_building_breakdown"]
-    if summary["project"] != "天熠星湖雅苑":
-        raise SystemExit(f"默认楼盘不是天熠星湖雅苑: {summary['project']}")
-    if summary["available"] <= 0 or summary["units_tracked"] <= 0:
-        raise SystemExit("天熠东方没有房源数据")
-    if buildings["units_tracked"] != summary["units_tracked"]:
-        raise SystemExit("分栋套数与概况不一致")
-    if not history.get("latest_vs_previous"):
-        raise SystemExit("没有最近两次快照对比")
-    print("\n[ok] 天熠东方 在售", summary["available"], "已售", summary["sold"],
-          "跟踪", summary["units_tracked"])
+    for label, body in (("天熠东方", tianyi), ("绿城凤起潮鸣", fengqi), ("保利珺华赋", junhua)):
+        if body.get("need_project") or body.get("need_disambiguation") or body.get("not_found"):
+            raise SystemExit(f"{label} 没有查到楼盘: {json.dumps(body, ensure_ascii=False)[:500]}")
+        if not body.get("units_tracked"):
+            raise SystemExit(f"{label} 套数为 0")
+        if "coverage" not in body:
+            raise SystemExit(f"{label} 没有 coverage")
+    if tianyi.get("district") != "工业园区" or fengqi.get("district") != "工业园区":
+        raise SystemExit("结果不是工业园区")
+    if fengqi.get("project") != "凤起潮鸣苑":
+        raise SystemExit(f"绿城凤起潮鸣没有解析到凤起潮鸣苑: {fengqi.get('project')}")
+    if junhua.get("project") != "君华雅筑":
+        raise SystemExit("保利珺华赋没有解析到备案名君华雅筑")
+    print("\n[ok]",
+          "天熠", tianyi["available"], "/", tianyi["units_tracked"],
+          "complete=" + str(tianyi["coverage"]["complete"]),
+          "| 凤起潮鸣", fengqi["available"], "/", fengqi["units_tracked"],
+          "| 珺华赋", junhua["available"], "/", junhua["units_tracked"])
 
 
 if __name__ == "__main__":

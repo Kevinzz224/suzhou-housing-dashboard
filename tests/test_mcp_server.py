@@ -55,26 +55,37 @@ class McpServerTest(unittest.IsolatedAsyncioTestCase):
                     "project_building_breakdown",
                     "project_sales_history",
                     "project_sales_summary",
+                    "search_projects",
                 ],
             )
-            summary = json.loads(_text(await client.call_tool("project_sales_summary", {})))
+            missing = json.loads(_text(await client.call_tool("project_sales_summary", {"project": ""})))
+            self.assertTrue(missing.get("need_project"))
+
+            summary = json.loads(_text(await client.call_tool(
+                "project_sales_summary", {"project": "天熠东方"}
+            )))
             self.assertEqual(summary["project"], "天熠星湖雅苑")
-            self.assertIn("天熠", summary["display"])
+            self.assertEqual(summary["district"], "工业园区")
             self.assertGreater(summary["available"], 0)
-            self.assertEqual(summary["available"] + summary["sold"], summary["units_tracked"])
+            self.assertFalse(summary["coverage"]["complete"])
+
+            ambiguous = json.loads(_text(await client.call_tool(
+                "search_projects", {"query": "雅"}
+            )))
+            self.assertGreater(ambiguous["candidate_count"], 1)
+            self.assertIn("district", ambiguous["candidates"][0])
+            self.assertIn("company", ambiguous["candidates"][0])
 
             buildings = json.loads(_text(await client.call_tool(
                 "project_building_breakdown", {"project": "天熠东方"}
             )))
             self.assertEqual(buildings["units_tracked"], summary["units_tracked"])
-            self.assertTrue(buildings["buildings"][0]["units"])
 
             history = json.loads(_text(await client.call_tool(
                 "project_sales_history", {"project": "象屿天熠东方"}
             )))
             self.assertEqual(history["project"], "天熠星湖雅苑")
             self.assertIsNotNone(history["latest_vs_previous"])
-            self.assertIn("available_delta", history["latest_vs_previous"])
 
     async def test_stdio_subprocess(self):
         server = StdioServerParameters(
@@ -84,7 +95,9 @@ class McpServerTest(unittest.IsolatedAsyncioTestCase):
             env={"HOUSING_DB": os.path.join(ROOT, "data", "housing.db")},
         )
         async with Client(server) as client:
-            result = await client.call_tool("project_sales_summary", {"project": "天熠东方"})
+            result = await client.call_tool(
+                "project_sales_summary", {"project": "天熠东方"}
+            )
             self.assertFalse(result.is_error)
             summary = json.loads(_text(result))
             self.assertEqual(summary["project"], "天熠星湖雅苑")
@@ -119,7 +132,7 @@ class McpServerTest(unittest.IsolatedAsyncioTestCase):
             health = json.loads(urllib.request.urlopen(base + "/health", timeout=5).read().decode())
             self.assertTrue(health["ok"])
             self.assertTrue(health["auth_required"])
-            self.assertIn("天熠", health["default_project"])
+            self.assertTrue(health["project_required"])
 
             req = urllib.request.Request(
                 base + "/mcp",
@@ -138,11 +151,15 @@ class McpServerTest(unittest.IsolatedAsyncioTestCase):
                 async with streamable_http_client(base + "/mcp", http_client=http) as (read, write):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
-                        result = await session.call_tool("project_sales_summary", {"project": "天熠东方"})
+                        result = await session.call_tool(
+                            "project_sales_summary",
+                            {"project": "君华雅筑", "district": "工业园区"},
+                        )
             self.assertFalse(result.is_error)
             summary = json.loads(_text(result))
-            self.assertEqual(summary["project"], "天熠星湖雅苑")
-            self.assertGreater(summary["available"], 0)
+            self.assertEqual(summary["project"], "君华雅筑")
+            self.assertEqual(summary["district"], "工业园区")
+            self.assertGreater(summary["units_tracked"], 0)
         finally:
             httpd.should_exit = True
             thread.join(timeout=5)

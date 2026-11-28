@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""只读查询：把看板用的 SQLite 聚合成楼盘销售结果。
+"""楼盘销售查询。只读本地 SQLite，不访问住建局。
 
-复用 scripts/serve.py 的楼盘名解析、备案名→推广名、以及「可售列表消失 = 已售」口径，
-不重新实现爬虫。数据库由 scripts/webforms_crawl.py 写入。
+数据由仓库里的每日爬虫写入 data/housing.db。这里复用 scripts/serve.py 的
+楼盘名、推广名和「可售列表消失 = 已售」。只覆盖工业园区。
 
-默认楼盘名来自 scripts/mcp_config.json（天熠东方），也可用环境变量 DEFAULT_PROJECT 覆盖。
-数据库路径：HOUSING_DB，否则仓库 data/housing.db。
+没有默认楼盘。project 必须由调用方给出。
 """
 from __future__ import annotations
 
@@ -13,9 +12,11 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import urllib.request
 from datetime import datetime, timedelta
 
+import live_lookup
 import serve
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,13 +36,15 @@ SOURCE_URL = (
     "http://spf.zfcjj.suzhou.gov.cn:8089/szfcweb/DataSerach/CanSaleHouseSelectIndex.aspx"
 )
 CAVEAT = (
-    "口径：数据来自苏州市区商品房销售网上管理系统（住建局）可售房源查询，"
-    "由本仓库爬虫写入 SQLite。站点只公布未售房源，从列表消失记为「已售/下架」，"
-    "没有单独的网签或认购字段。单价是页面「参考单价」（元/㎡），"
-    "总价由单价×建筑面积推算（万元），不是备案总价。"
-    "套数只覆盖已入库的查询范围（见 scope.monitored_queries），"
-    "不在这些条件里的户型不会出现。"
+    "口径：读的是本仓库每日抓取写进 SQLite 的工业园区住宅数据，这次查询没有访问住建局。"
+    "站点只公布未售房源，从列表消失记为已售/下架，没有网签或认购字段。"
+    "单价是页面「参考单价」（元/㎡），总价由单价×建筑面积推算（万元），不是备案总价。"
+    "当前每日任务主要是工业园区住宅 140–180㎡（另有珺华赋 180㎡ 以上）。"
+    "是不是全户型、哪一次抓取、带了什么筛选，看 coverage。"
 )
+
+_LOCK = threading.Lock()
+_RETRY_COOLDOWN_MIN = 30
 
 
 class QueryError(Exception):
@@ -70,12 +73,22 @@ def load_config() -> dict:
     return data
 
 
-def default_project_name() -> str:
-    env = (os.environ.get("DEFAULT_PROJECT") or "").strip()
+def stale_hours() -> float:
+    env = (os.environ.get("HOUSING_STALE_HOURS") or "").strip()
     if env:
-        return env
-    name = (load_config().get("default_project") or "").strip()
-    return name or "天熠东方"
+        try:
+            return float(env)
+        except ValueError as e:
+            raise QueryError("HOUSING_STALE_HOURS 必须是数字") from e
+    try:
+        return float(load_config().get("stale_hours") or 36)
+    except (TypeError, ValueError) as e:
+        raise QueryError("mcp_config.json 的 stale_hours 必须是数字") from e
+
+
+def _aliases() -> dict:
+    raw = load_config().get("aliases") or {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def resolve_db_path() -> str:
@@ -169,75 +182,279 @@ def scope_note(conn: sqlite3.Connection, rows: list[dict] | None = None) -> dict
     }
 
 
-def _hit(project: dict, queried: str, used_default: bool, matched_by: str) -> dict:
+def _refresh_mode(value: str | None) -> str:
+    mode = (value or "auto").strip().lower()
+    if mode not in ("auto", "never", "force"):
+        raise QueryError("refresh 只能是 auto、never 或 force")
+    return mode
+
+
+def _district_code_arg(value: str | None) -> str:
+    """空串表示工业园区。其他区域会抛 QueryError。"""
+    try:
+        return live_lookup.normalize_district(value)
+    except live_lookup.LiveLookupError as e:
+        raise QueryError(str(e)) from e
+
+
+def _district_of_row(row: dict) -> str:
+    parsed = _parse_query(row.get("query")) or {}
+    code = str(parsed.get("ddl_qy") or "")
+    if code in live_lookup.DISTRICT_BY_CODE:
+        return code
+    loc = row.get("location") or ""
+    for dist_code, _label, aliases in live_lookup.DISTRICTS:
+        if any(alias and alias in loc for alias in aliases):
+            return dist_code
+    return ""
+
+
+def _groups(conn: sqlite3.Connection) -> dict[tuple[str, str], list[dict]]:
+    buckets: dict[tuple[str, str], list[dict]] = {}
+    for row in serve.q(conn, "SELECT * FROM listings"):
+        name = serve.project_of(row.get("location"))
+        if not name or name == "未知":
+            continue
+        buckets.setdefault((name, _district_of_row(row)), []).append(row)
+    return buckets
+
+
+def _display(name: str) -> str:
+    return serve.apply_alias(name, serve._load_alias())
+
+
+def _company(rows: list[dict]) -> str:
+    counts: dict[str, int] = {}
+    for row in rows:
+        company = (row.get("company") or "").strip()
+        if company:
+            counts[company] = counts.get(company, 0) + 1
+    if not counts:
+        return ""
+    return max(counts, key=counts.get)
+
+
+def _area_text(params: dict) -> str | None:
+    low = str(params.get("txt_Area1") or "").strip()
+    high = str(params.get("txt_Area2") or "").strip()
+    if not low and not high:
+        return None
+    return f"{low or '不限'}–{high or '不限'}㎡"
+
+
+def _specific(params: dict, name: str) -> bool:
+    pro = str(params.get("txt_Pro") or "").strip()
+    return bool(pro) and (pro == name or pro in name or name in pro)
+
+
+def _parse_stamp(value: str | None):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _minutes_ago(stamp: str | None) -> float | None:
+    parsed = _parse_stamp(stamp)
+    if not parsed:
+        return None
+    return (serve.now_cn() - parsed).total_seconds() / 60
+
+
+def _is_fresh(stamp: str | None) -> bool:
+    age = _minutes_ago(stamp)
+    if age is None:
+        return False
+    return age <= stale_hours() * 60
+
+
+def _snapshot_rows(conn: sqlite3.Connection) -> list[dict]:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    note_sql = ", note" if "note" in cols else ""
+    rows = serve.q(
+        conn,
+        f"SELECT taken_at, query, fetched, dtot{note_sql} FROM snapshots ORDER BY taken_at",
+    )
+    out = []
+    for row in rows:
+        params = _parse_query(row.get("query")) or {}
+        note = {}
+        if row.get("note"):
+            try:
+                note = json.loads(row["note"])
+            except json.JSONDecodeError:
+                note = {}
+        out.append({
+            "taken_at": row.get("taken_at"),
+            "params": params,
+            "fetched": row.get("fetched"),
+            "dtot": row.get("dtot"),
+            "failed_pages": note.get("failed_pages") or [],
+            "truncated": bool(note.get("truncated")),
+            "partial_reason": note.get("partial_reason") or "",
+        })
+    return out
+
+
+def _coverage(conn: sqlite3.Connection, name: str, code: str, rows: list[dict]) -> dict:
+    matched = []
+    for snap in _snapshot_rows(conn):
+        params = snap["params"]
+        if code and params.get("ddl_qy") and params.get("ddl_qy") != code:
+            continue
+        if _specific(params, name):
+            matched.append(snap)
+    best = None
+    for snap in matched:
+        if not _area_text(snap["params"]):
+            best = snap
+    if best is None and matched:
+        best = matched[-1]
+
+    area = None
+    complete = False
+    reason = None
+    site_total = None
+    fetched = None
+    failed: list = []
+    taken = None
+    project_specific = False
+    if best:
+        project_specific = True
+        taken = best["taken_at"]
+        fetched = best.get("fetched")
+        site_total = best.get("dtot") or None
+        failed = best.get("failed_pages") or []
+        area = _area_text(best["params"])
+        if area:
+            complete = False
+            reason = f"最近一次按项目名的抓取仍带建筑面积 {area}"
+            site_total = None
+        elif failed or best.get("truncated"):
+            complete = False
+            reason = best.get("partial_reason") or f"翻页失败：{failed}"
+        elif site_total and fetched == site_total:
+            complete = True
+        elif site_total and fetched != site_total:
+            complete = False
+            reason = f"入库 {fetched} 条，站点报可售 {site_total} 条"
+        else:
+            complete = False
+            reason = "页面没有给出总条数，不能确认是否抓全"
+    else:
+        queries = [_parse_query(row.get("query")) or {} for row in rows]
+        areas = [text for text in (_area_text(q) for q in queries) if text]
+        if areas:
+            area = areas[0]
+            reason = f"库里这些房源来自带建筑面积 {area} 的批量抓取，不是该楼盘全量可售"
+        else:
+            reason = "没有按项目名抓取的快照，无法确认是否全量"
+
+    last_seen = max((row.get("last_seen_at") or "" for row in rows), default="")
+    stamp = taken or last_seen
     return {
-        "project": project["project"],
-        "display": project.get("display") or project["project"],
-        "queried_as": queried,
-        "used_default": used_default,
-        "matched_by": matched_by,
+        "district": live_lookup.district_label(code),
+        "district_code": code,
+        "usage": "住宅",
+        "area_filter": area,
+        "project_specific": project_specific,
+        "complete": complete,
+        "partial_reason": None if complete else reason,
+        "site_reported_available": site_total,
+        "fetched_rows": fetched,
+        "failed_pages": failed,
+        "last_crawl": taken,
+        "last_seen_at": last_seen or None,
+        "fresh": _is_fresh(stamp),
+        "stale_hours": stale_hours(),
     }
 
 
-def resolve_project(conn: sqlite3.Connection, name: str | None) -> dict:
-    """把用户说的楼盘名解析成库里的备案名。
-
-    接受备案名、推广名、mcp_config.json 里的别名，以及唯一的部分匹配。
-    多个楼盘都沾边时抛 QueryError，避免查错盘。
-    """
-    raw = (name or "").strip()
-    used_default = False
-    if not raw:
-        raw = default_project_name()
-        used_default = True
-
-    projects = serve.api_projects(conn)
-    by_project = {p["project"]: p for p in projects}
-    by_display: dict[str, list] = {}
-    for p in projects:
-        by_display.setdefault(p.get("display") or p["project"], []).append(p)
-
-    aliases = load_config().get("aliases") or {}
-    if not isinstance(aliases, dict):
-        aliases = {}
-    target = aliases.get(raw)
-    if isinstance(target, str) and target.strip():
-        target = target.strip()
-        if target in by_project:
-            return _hit(by_project[target], raw, used_default, "config_alias")
-        disp = by_display.get(target) or []
-        if len(disp) == 1:
-            return _hit(disp[0], raw, used_default, "config_alias")
-
-    if raw in by_project:
-        return _hit(by_project[raw], raw, used_default, "record_name")
-    disp = by_display.get(raw) or []
-    if len(disp) == 1:
-        return _hit(disp[0], raw, used_default, "display_name")
-
-    hits = []
-    seen = set()
-    for p in projects:
-        blob_parts = [p["project"], p.get("display") or ""]
-        if any(raw in part or (part and part in raw) for part in blob_parts):
-            if p["project"] not in seen:
-                seen.add(p["project"])
-                hits.append(p)
-    if len(hits) == 1:
-        return _hit(hits[0], raw, used_default, "partial")
-    if len(hits) > 1:
-        lines = "、".join(f"{p.get('display') or p['project']}（备案名 {p['project']}）" for p in hits[:12])
-        extra = f" 等 {len(hits)} 个" if len(hits) > 12 else ""
-        raise QueryError(f"「{raw}」匹配到多个楼盘：{lines}{extra}。请用备案名或推广名收窄。")
-    raise QueryError(
-        f"库里没有楼盘「{raw}」。可用 list_projects 查看已入库楼盘。"
-        "名称用备案名或推广名，例如天熠东方 / 象屿天熠东方 / 天熠星湖雅苑。"
-    )
+def _candidate(conn, name, code, rows, score, match) -> dict:
+    units = [_unit(row) for row in rows]
+    available = sum(1 for unit in units if unit["status"] == "可售")
+    sold = len(units) - available
+    return {
+        "project": name,
+        "display": _display(name),
+        "district": live_lookup.district_label(code),
+        "district_code": code,
+        "address": _address(rows),
+        "company": _company(rows),
+        "available": available,
+        "sold": sold,
+        "units_tracked": len(units),
+        "score": score,
+        "match": match,
+        "coverage": _coverage(conn, name, code, rows),
+    }
 
 
-def _project_rows(conn: sqlite3.Connection, canonical: str) -> list[dict]:
-    rows = serve.q(conn, "SELECT * FROM listings")
-    return [r for r in rows if serve.project_of(r.get("location")) == canonical]
+def _public_candidate(item: dict) -> dict:
+    return {key: item[key] for key in (
+        "project", "display", "district", "district_code", "address", "company",
+        "available", "sold", "units_tracked", "match", "coverage",
+    ) if key in item}
+
+
+def _score(query: str, name: str) -> tuple[int, str]:
+    display = _display(name)
+    target = str(_aliases().get(query) or "").strip()
+    if query == name or query == display:
+        return 100, "exact"
+    if target and target in (name, display):
+        return 100, "alias"
+    if query and (query in name or (display and query in display)):
+        return 70, "partial"
+    if (name and name in query) or (display and len(display) >= 2 and display in query):
+        return 60, "partial"
+    return 0, ""
+
+
+def search_local(conn: sqlite3.Connection, query: str, district_code: str | None) -> list[dict]:
+    found = []
+    for (name, code), rows in _groups(conn).items():
+        if district_code and code != district_code:
+            continue
+        score, match = _score(query, name)
+        if not score:
+            continue
+        found.append(_candidate(conn, name, code, rows, score, match))
+    found.sort(key=lambda item: (-item["score"], -item["available"], item["project"]))
+    return found
+
+
+def _choose(hits: list[dict]) -> dict | None:
+    if not hits:
+        return None
+    top = max(item["score"] for item in hits)
+    best = [item for item in hits if item["score"] == top]
+    if len(best) == 1 and (top >= 100 or len(hits) == 1):
+        return best[0]
+    return None
+
+
+def _need_project() -> dict:
+    return {
+        "need_project": True,
+        "message": "请提供楼盘名（备案名、推广名或别名）。没有默认楼盘。可先用 search_projects 或 list_projects。",
+    }
+
+
+def _ambiguous(query: str, hits: list[dict]) -> dict:
+    return {
+        "need_disambiguation": True,
+        "query": query,
+        "message": f"「{query}」在工业园区对应多个楼盘。请改用完整备案名或推广名。",
+        "candidates": [_public_candidate(item) for item in hits[:20]],
+        "candidate_count": len(hits),
+    }
+
+
+def _rows_of(conn, name: str, code: str) -> list[dict]:
+    return _groups(conn).get((name, code), [])
 
 
 def _split_key(row: dict) -> tuple[str, str, str]:
@@ -300,8 +517,10 @@ def _unit(row: dict) -> dict:
 def _address(rows: list[dict]) -> str:
     for r in rows:
         loc = r.get("location") or ""
-        if loc:
-            return re.sub(r"\d+幢.*$", "", loc).strip()
+        if not loc:
+            continue
+        loc = re.sub(r"\d+幢.*$", "", loc).strip()
+        return re.sub(r"\d+$", "", loc).strip()
     return ""
 
 
@@ -318,120 +537,95 @@ def _price_stats(units: list[dict]) -> dict:
     }
 
 
-def list_projects(conn: sqlite3.Connection) -> dict:
-    default = resolve_project(conn, "")
-    projects = []
-    for p in serve.api_projects(conn):
-        projects.append({
-            "project": p["project"],
-            "display": p.get("display") or p["project"],
-            "company": p.get("company") or "",
-            "available": p["alive"],
-            "sold": p["sold"],
-            "units_tracked": p["total"],
-            "avg_unit_price": p.get("avg_price"),
-            "avg_area_sqm": p.get("avg_area"),
-            "sell_through_rate_pct": p.get("sell_rate"),
-            "is_default": p["project"] == default["project"],
-        })
-    return {
-        "default_project": default["project"],
-        "default_display": default["display"],
-        "default_query": default_project_name(),
-        "count": len(projects),
-        "projects": projects,
-        "caveat": CAVEAT,
-        "scope": scope_note(conn),
-    }
+def _within(value: str | None, days: int) -> bool:
+    parsed = _parse_stamp(value)
+    if not parsed:
+        return False
+    return (serve.now_cn() - parsed).days < days
 
 
-def sales_summary(conn: sqlite3.Connection, project: str = "") -> dict:
-    ident = resolve_project(conn, project)
-    rows = _project_rows(conn, ident["project"])
-    if not rows:
-        raise QueryError(f"楼盘「{ident['project']}」没有房源记录。")
-    detail = serve.api_project(conn, ident["project"], days=30)
-    if not detail:
-        raise QueryError(f"楼盘「{ident['project']}」没有房源记录。")
-
-    units = [_unit(r) for r in rows]
-    available = [u for u in units if u["status"] == "可售"]
-    sold = [u for u in units if u["status"] == "已售"]
+def _summary_from(conn, chosen: dict, queried: str) -> dict:
+    rows = _rows_of(conn, chosen["project"], chosen["district_code"])
+    units = [_unit(row) for row in rows]
+    available = [unit for unit in units if unit["status"] == "可售"]
+    sold = [unit for unit in units if unit["status"] == "已售"]
     by_building: dict[str, dict] = {}
-    for u in units:
-        b = by_building.setdefault(u["building"], {
-            "building": u["building"],
-            "building_label": u["building_label"],
+    for unit in units:
+        bucket = by_building.setdefault(unit["building"], {
+            "building": unit["building"],
+            "building_label": unit["building_label"],
             "available": 0,
             "sold": 0,
             "total": 0,
         })
-        b["total"] += 1
-        b["sold" if u["status"] == "已售" else "available"] += 1
-    buildings = sorted(by_building.values(), key=lambda b: _num_key(b["building"]))
-
+        bucket["total"] += 1
+        bucket["sold" if unit["status"] == "已售" else "available"] += 1
+    sold7 = [unit for unit in sold if _within(unit.get("sold_at"), 7)]
+    sold30 = [unit for unit in sold if _within(unit.get("sold_at"), 30)]
+    new7 = [unit for unit in units if _within(unit.get("first_seen_at"), 7)]
+    new30 = [unit for unit in units if _within(unit.get("first_seen_at"), 30)]
+    rate7 = round(len(sold7) / 7, 2)
+    rate30 = round(len(sold30) / 30, 2)
+    amount30 = sum((unit.get("total_price_wan") or 0) for unit in sold30)
     layouts: dict[str, int] = {}
-    for u in available:
-        layouts[u.get("layout") or "未知"] = layouts.get(u.get("layout") or "未知", 0) + 1
-
-    prices = _price_stats(available)
-    recent_sold = []
-    for u in sorted(sold, key=lambda x: x.get("sold_at") or "", reverse=True)[:10]:
-        recent_sold.append({
-            "location": u["location"],
-            "building_label": u["building_label"],
-            "unit": u["unit"],
-            "area_sqm": u["area_sqm"],
-            "unit_price": u["unit_price"],
-            "total_price_wan": u["total_price_wan"],
-            "sold_at": (u.get("sold_at") or "")[:10],
+    for unit in available:
+        key = unit.get("layout") or "未知"
+        layouts[key] = layouts.get(key, 0) + 1
+    recent = []
+    for unit in sorted(sold, key=lambda item: item.get("sold_at") or "", reverse=True)[:10]:
+        recent.append({
+            "location": unit["location"],
+            "building_label": unit["building_label"],
+            "unit": unit["unit"],
+            "area_sqm": unit["area_sqm"],
+            "unit_price": unit["unit_price"],
+            "total_price_wan": unit["total_price_wan"],
+            "sold_at": (unit.get("sold_at") or "")[:10],
         })
-
+    total = len(units)
     return {
-        "project": ident["project"],
-        "display": ident["display"],
-        "queried_as": ident["queried_as"],
-        "matched_by": ident["matched_by"],
-        "company": rows[0].get("company") or "",
-        "address": _address(rows),
+        "project": chosen["project"],
+        "display": chosen["display"],
+        "queried_as": queried,
+        "matched_by": chosen.get("match"),
+        "district": chosen["district"],
+        "district_code": chosen["district_code"],
+        "company": chosen["company"],
+        "address": chosen["address"],
         "available": len(available),
         "sold": len(sold),
-        "units_tracked": len(units),
-        "sell_through_rate_pct": detail["sell_rate"],
-        **prices,
-        "sold_7d": detail["sold_7d"],
-        "sold_30d": detail["sold_30d"],
-        "new_7d": detail["new_7d"],
-        "new_30d": detail["new_30d"],
-        "sold_per_day_7d": detail["sold_rate_7d"],
-        "sold_per_day_30d": detail["sold_rate_30d"],
-        "amount_30d_wan": detail["amount_30d_wan"],
-        "days_to_clear": detail["days_to_clear"],
+        "units_tracked": total,
+        "sell_through_rate_pct": round(len(sold) / total * 100, 1) if total else 0,
+        **_price_stats(available),
+        "sold_7d": len(sold7),
+        "sold_30d": len(sold30),
+        "new_7d": len(new7),
+        "new_30d": len(new30),
+        "sold_per_day_7d": rate7,
+        "sold_per_day_30d": rate30,
+        "amount_30d_wan": round(amount30, 1),
+        "days_to_clear": round(len(available) / rate7) if rate7 else None,
         "available_layouts": layouts,
-        "buildings": buildings,
-        "recent_sold": recent_sold,
+        "buildings": sorted(by_building.values(), key=lambda item: _num_key(item["building"])),
+        "recent_sold": recent,
         "wangqian_count": None,
         "rengou_count": None,
+        "coverage": _coverage(conn, chosen["project"], chosen["district_code"], rows),
         "caveat": CAVEAT,
-        "scope": scope_note(conn, rows),
     }
 
 
-def building_breakdown(conn: sqlite3.Connection, project: str = "", include_units: bool = True) -> dict:
-    ident = resolve_project(conn, project)
-    rows = _project_rows(conn, ident["project"])
-    if not rows:
-        raise QueryError(f"楼盘「{ident['project']}」没有房源记录。")
-    units = [_unit(r) for r in rows]
+def _breakdown_from(conn, chosen: dict, queried: str, include_units: bool) -> dict:
+    rows = _rows_of(conn, chosen["project"], chosen["district_code"])
+    units = [_unit(row) for row in rows]
     grouped: dict[str, list] = {}
-    for u in units:
-        grouped.setdefault(u["building"], []).append(u)
-
+    for unit in units:
+        grouped.setdefault(unit["building"], []).append(unit)
     buildings = []
-    for building, group in sorted(grouped.items(), key=lambda kv: _num_key(kv[0])):
-        group.sort(key=lambda u: _num_key(u.get("unit") or ""))
-        available = [u for u in group if u["status"] == "可售"]
-        sold = [u for u in group if u["status"] == "已售"]
+    for building, group in sorted(grouped.items(), key=lambda item: _num_key(item[0])):
+        group.sort(key=lambda unit: _num_key(unit.get("unit") or ""))
+        available = [unit for unit in group if unit["status"] == "可售"]
+        sold = [unit for unit in group if unit["status"] == "已售"]
         item = {
             "building": building,
             "building_label": group[0]["building_label"],
@@ -439,26 +633,223 @@ def building_breakdown(conn: sqlite3.Connection, project: str = "", include_unit
             "sold": len(sold),
             "total": len(group),
             **_price_stats(available),
-            "layouts": sorted({u.get("layout") or "未知" for u in group}),
+            "layouts": sorted({unit.get("layout") or "未知" for unit in group}),
         }
         if include_units:
             item["units"] = group
         buildings.append(item)
-
     return {
-        "project": ident["project"],
-        "display": ident["display"],
-        "queried_as": ident["queried_as"],
-        "company": rows[0].get("company") or "",
-        "address": _address(rows),
-        "available": sum(b["available"] for b in buildings),
-        "sold": sum(b["sold"] for b in buildings),
+        "project": chosen["project"],
+        "display": chosen["display"],
+        "queried_as": queried,
+        "district": chosen["district"],
+        "company": chosen["company"],
+        "address": chosen["address"],
+        "available": sum(item["available"] for item in buildings),
+        "sold": sum(item["sold"] for item in buildings),
         "units_tracked": len(units),
         "include_units": bool(include_units),
         "buildings": buildings,
+        "coverage": _coverage(conn, chosen["project"], chosen["district_code"], rows),
         "caveat": CAVEAT,
-        "scope": scope_note(conn, rows),
     }
+
+
+def _attach_live(body: dict, prepared: dict) -> dict:
+    body["source"] = "本地数据库（每日抓取，本次未访问住建局）"
+    return body
+
+
+def _should_crawl(chosen: dict | None, mode: str) -> bool:
+    if mode == "force":
+        return True
+    if mode == "never":
+        return False
+    if chosen is None:
+        return True
+    cov = chosen["coverage"]
+    if cov.get("complete") and cov.get("fresh"):
+        return False
+    age = _minutes_ago(cov.get("last_crawl"))
+    if cov.get("project_specific") and not cov.get("complete") and age is not None and age < _RETRY_COOLDOWN_MIN:
+        return False
+    return True
+
+
+def _names_for_live(raw: str, chosen: dict | None) -> list[str]:
+    names = []
+    if chosen:
+        names.append(chosen["project"])
+    target = str(_aliases().get(raw) or "").strip()
+    if target:
+        names.append(target)
+    names.append(raw)
+    out = []
+    for name in names:
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _previews_from_probes(probes: list[dict]) -> list[dict]:
+    grouped: dict[tuple[str, str], list] = {}
+    totals: dict[tuple[str, str], int | None] = {}
+    for probe in probes:
+        code = probe.get("district_code") or ""
+        for row in probe.get("rows") or []:
+            name = serve.project_of(row.get("location"))
+            if not name or name == "未知":
+                continue
+            grouped.setdefault((name, code), []).append(row)
+            totals[(name, code)] = probe.get("total")
+    previews = []
+    for (name, code), rows in grouped.items():
+        previews.append({
+            "project": name,
+            "display": _display(name),
+            "district": live_lookup.district_label(code),
+            "district_code": code,
+            "address": _address(rows),
+            "company": _company(rows),
+            "available": None,
+            "sold": None,
+            "units_tracked": None,
+            "seen_on_first_page": len(rows),
+            "site_reported_available": totals.get((name, code)),
+            "match": "live",
+            "cached": False,
+        })
+    return previews
+
+
+def _live_fill(*_args, **_kwargs):
+    """查询路径禁止打开住建局。每日爬虫负责更新数据库。"""
+    raise QueryError("查询只读本地每日抓取的数据库，不会访问住建局。")
+
+
+def ensure_loaded(project: str, district: str = "") -> dict:
+    """从本地库选定唯一楼盘。不访问住建局。"""
+    raw = (project or "").strip()
+    if not raw:
+        return _need_project()
+    code = _district_code_arg(district)
+    conn = connect()
+    try:
+        hits = search_local(conn, raw, code)
+    finally:
+        conn.close()
+    chosen = _choose(hits)
+    if chosen is None and hits:
+        return _ambiguous(raw, hits)
+    if not chosen:
+        return {
+            "not_found": True,
+            "query": raw,
+            "district": "工业园区",
+            "message": (
+                f"本地库里没有工业园区楼盘「{raw}」。"
+                "数据来自每日抓取，这次查询不会访问住建局。"
+                "可先用 search_projects 或 list_projects 看已入库的名字。"
+            ),
+        }
+    return {"selected": chosen, "queried_as": raw}
+
+
+def _selected_rows(prepared: dict):
+    if "selected" not in prepared:
+        return prepared, None
+    chosen = prepared["selected"]
+    conn = connect()
+    try:
+        hits = search_local(conn, chosen["project"], chosen.get("district_code") or None)
+        picked = _choose(hits) or (hits[0] if len(hits) == 1 else None)
+        if not picked:
+            conn.close()
+            return {
+                "not_found": True,
+                "query": prepared.get("queried_as") or chosen["project"],
+                "message": "补抓之后仍对不上楼盘名。",
+            }, None
+        return None, (conn, picked)
+    except Exception:
+        conn.close()
+        raise
+
+
+def list_projects(district: str = "") -> dict:
+    code = _district_code_arg(district)
+    conn = connect()
+    try:
+        projects = []
+        for (name, dist), rows in _groups(conn).items():
+            if code and dist != code:
+                continue
+            projects.append(_public_candidate(_candidate(conn, name, dist, rows, 0, "listed")))
+    finally:
+        conn.close()
+    projects.sort(key=lambda item: (-(item.get("available") or 0), item["project"]))
+    return {
+        "count": len(projects),
+        "district": live_lookup.district_label(code) if code else "",
+        "projects": projects,
+        "caveat": CAVEAT,
+    }
+
+
+def search_projects(query: str, district: str = "") -> dict:
+    raw = (query or "").strip()
+    if not raw:
+        return {
+            "need_project": True,
+            "message": "search_projects 需要楼盘名关键字。要浏览已入库楼盘，用 list_projects。",
+        }
+    code = _district_code_arg(district)
+    conn = connect()
+    try:
+        hits = search_local(conn, raw, code)
+    finally:
+        conn.close()
+    chosen = _choose(hits)
+    return {
+        "query": raw,
+        "district": "工业园区",
+        "selected": _public_candidate(chosen) if chosen else None,
+        "candidates": [_public_candidate(item) for item in hits[:20]],
+        "candidate_count": len(hits),
+        "source": "本地数据库（每日抓取）",
+        "not_found": not hits,
+        "message": None if hits else f"本地库里没有工业园区楼盘「{raw}」。这次查询没有访问住建局。",
+    }
+
+
+def sales_summary(project: str, district: str = "") -> dict:
+    prepared = ensure_loaded(project, district)
+    if "selected" not in prepared:
+        return prepared
+    err, pair = _selected_rows(prepared)
+    if err:
+        return err
+    conn, picked = pair
+    try:
+        body = _summary_from(conn, picked, prepared.get("queried_as") or project)
+    finally:
+        conn.close()
+    return _attach_live(body, prepared)
+
+
+def building_breakdown(project: str, district: str = "", include_units: bool = True) -> dict:
+    prepared = ensure_loaded(project, district)
+    if "selected" not in prepared:
+        return prepared
+    err, pair = _selected_rows(prepared)
+    if err:
+        return err
+    conn, picked = pair
+    try:
+        body = _breakdown_from(conn, picked, prepared.get("queried_as") or project, include_units)
+    finally:
+        conn.close()
+    return _attach_live(body, prepared)
 
 
 def _parse_day(value: str, label: str) -> str:
@@ -513,27 +904,22 @@ def _brief_change(row: dict) -> dict:
     }
 
 
-def sales_history(
-    conn: sqlite3.Connection,
-    project: str = "",
-    date_from: str = "",
-    date_to: str = "",
-) -> dict:
-    """日期范围内的存量曲线，以及最近两次抓取快照的套数差和期间成交/新挂。"""
-    ident = resolve_project(conn, project)
-    rows = _project_rows(conn, ident["project"])
+def _history_from(conn, chosen: dict, queried: str, date_from: str, date_to: str) -> dict:
+    rows = _rows_of(conn, chosen["project"], chosen["district_code"])
     if not rows:
-        raise QueryError(f"楼盘「{ident['project']}」没有房源记录。")
+        raise QueryError(f"楼盘「{chosen['project']}」没有房源记录。")
     start, end = _date_window(date_from, date_to)
-    times = _snapshot_times(conn)
-    in_range = [t for t in times if start <= t[:10] <= end]
+    first_seen = min((row.get("first_seen_at") or "9999") for row in rows)
+    times = [stamp for stamp in _snapshot_times(conn) if stamp >= first_seen]
+    in_range = [stamp for stamp in times if start <= stamp[:10] <= end]
 
-    daily = []
     by_day: dict[str, str] = {}
-    for t in in_range:
-        by_day[t[:10]] = t  # 同一天保留最后一次抓取
-    for day, taken_at in by_day.items():
-        daily.append({"date": day, "taken_at": taken_at, "available": _alive_at(rows, taken_at)})
+    for stamp in in_range:
+        by_day[stamp[:10]] = stamp
+    daily = [
+        {"date": day, "taken_at": taken_at, "available": _alive_at(rows, taken_at)}
+        for day, taken_at in by_day.items()
+    ]
 
     def _in_open_interval(value: str | None, lo: str | None, hi: str) -> bool:
         if not value:
@@ -546,19 +932,17 @@ def sales_history(
 
     latest_vs_previous = None
     if in_range:
-        # 同一次抓取会为每条查询各写一条快照（往往只隔几秒）。
-        # 「上一次」取上一天的最后一条，而不是同一轮里的另一条查询。
         latest = in_range[-1]
-        earlier_days = [t for t in times if t[:10] < latest[:10]]
+        earlier_days = [stamp for stamp in times if stamp[:10] < latest[:10]]
         prev = earlier_days[-1] if earlier_days else None
         sold_between = []
         listed_between = []
         if prev:
-            for r in rows:
-                if _in_open_interval(r.get("sold_at"), prev, latest):
-                    sold_between.append(_brief_change(r))
-                if _in_open_interval(r.get("first_seen_at"), prev, latest):
-                    listed_between.append(_brief_change(r))
+            for row in rows:
+                if _in_open_interval(row.get("sold_at"), prev, latest):
+                    sold_between.append(_brief_change(row))
+                if _in_open_interval(row.get("first_seen_at"), prev, latest):
+                    listed_between.append(_brief_change(row))
         alive_latest = _alive_at(rows, latest)
         alive_prev = _alive_at(rows, prev) if prev else None
         latest_vs_previous = {
@@ -576,32 +960,48 @@ def sales_history(
 
     sold_in_range = []
     listed_in_range = []
-    for r in rows:
-        sold_at = r.get("sold_at") or ""
-        first_seen = r.get("first_seen_at") or ""
+    for row in rows:
+        sold_at = row.get("sold_at") or ""
+        seen = row.get("first_seen_at") or ""
         if sold_at and start <= sold_at[:10] <= end:
-            sold_in_range.append(_brief_change(r))
-        if first_seen and start <= first_seen[:10] <= end:
-            listed_in_range.append(_brief_change(r))
-    sold_in_range.sort(key=lambda u: u.get("sold_at") or "")
-    listed_in_range.sort(key=lambda u: u.get("first_seen_at") or "")
-
+            sold_in_range.append(_brief_change(row))
+        if seen and start <= seen[:10] <= end:
+            listed_in_range.append(_brief_change(row))
+    sold_in_range.sort(key=lambda unit: unit.get("sold_at") or "")
+    listed_in_range.sort(key=lambda unit: unit.get("first_seen_at") or "")
     note = None
     if not in_range:
-        note = f"{start} 至 {end} 之间没有抓取快照。成交明细仍按 sold_at / first_seen_at 落在该区间统计。"
-
+        note = f"{start} 至 {end} 之间没有这个楼盘入库之后的抓取快照。"
     return {
-        "project": ident["project"],
-        "display": ident["display"],
-        "queried_as": ident["queried_as"],
+        "project": chosen["project"],
+        "display": chosen["display"],
+        "queried_as": queried,
+        "district": chosen["district"],
         "date_from": start,
         "date_to": end,
+        "tracked_since": first_seen,
         "snapshot_count": len(in_range),
         "daily": daily,
         "latest_vs_previous": latest_vs_previous,
         "sold_in_range": sold_in_range,
         "newly_listed_in_range": listed_in_range,
         "note": note,
+        "history_limit": "曲线只统计每日爬虫已经写入本地库的房源，不另去住建局现查。",
+        "coverage": _coverage(conn, chosen["project"], chosen["district_code"], rows),
         "caveat": CAVEAT,
-        "scope": scope_note(conn, rows),
     }
+
+
+def sales_history(project: str, district: str = "", date_from: str = "", date_to: str = "") -> dict:
+    prepared = ensure_loaded(project, district)
+    if "selected" not in prepared:
+        return prepared
+    err, pair = _selected_rows(prepared)
+    if err:
+        return err
+    conn, picked = pair
+    try:
+        body = _history_from(conn, picked, prepared.get("queried_as") or project, date_from, date_to)
+    finally:
+        conn.close()
+    return _attach_live(body, prepared)

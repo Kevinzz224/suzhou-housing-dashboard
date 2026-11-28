@@ -42,7 +42,7 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_unit.py' -v
 
       - name: 楼盘查询（真实库，标准库，不依赖 MCP SDK）
-        run: python -m unittest tests.test_housing_query -v
+        run: python -m unittest tests.test_housing_query tests.test_live_lookup -v
 
       - name: 安装 MCP SDK 并测试服务器
         run: |

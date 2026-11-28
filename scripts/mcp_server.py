@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""苏州楼市 MCP 服务：默认查询工业园区「天熠东方」的房屋销售情况。
+"""苏州楼市 MCP 服务：按楼盘名查询住建局可售数据。
 
 官方 Python MCP SDK 2.x 里，原来的 FastMCP 改名为 MCPServer
 （from mcp.server.mcpserver import MCPServer）。本文件用的就是这一套。
@@ -35,12 +35,12 @@ from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse, Response  # noqa: E402
 
 INSTRUCTIONS = (
-    "查询苏州住建局商品房可售数据（本仓库已抓取的 SQLite）。"
-    "默认楼盘是苏州工业园区天熠东方（备案名天熠星湖雅苑，推广名象屿天熠东方）。"
-    "project 参数留空即查这个盘，也可以填其他已入库楼盘的备案名或推广名。"
-    "已售表示该房源从住建局可售列表消失，不是网签数，也没有认购数。"
-    "套数只覆盖爬虫入库的查询范围（当前仓库默认是工业园区住宅 140–180㎡），"
-    "不要把结果说成全盘全户型。"
+    "只查询苏州工业园区、已经由每日爬虫写入本地数据库的商品房可售数据。"
+    "不要为了回答去访问住建局网站。不查吴中、相城、高新、姑苏、吴江。"
+    "project 必填，可以是备案名、推广名或别名。没有默认楼盘。"
+    "名字对上多个楼盘时不要猜，把候选（备案名、推广名、地址、开发商）交给用户选。"
+    "coverage 会说明这次数字来自哪次抓取、有没有面积筛选。数字往往不是全户型。"
+    "已售表示房源从可售列表消失，不是网签，也没有认购数。"
 )
 
 
@@ -80,15 +80,9 @@ def _auth_token(explicit: str | None) -> str:
 
 def _run(fn, *args, **kwargs):
     try:
-        conn = housing_query.connect()
+        return fn(*args, **kwargs)
     except housing_query.QueryError as e:
         raise ToolError(str(e)) from e
-    try:
-        return fn(conn, *args, **kwargs)
-    except housing_query.QueryError as e:
-        raise ToolError(str(e)) from e
-    finally:
-        conn.close()
 
 
 def build_server(auth_token: str | None = None) -> MCPServer:
@@ -106,7 +100,7 @@ def build_server(auth_token: str | None = None) -> MCPServer:
 
     server = MCPServer(
         "suzhou-housing",
-        title="苏州楼市 · 天熠东方",
+        title="苏州楼市销售查询",
         instructions=INSTRUCTIONS,
         **kwargs,
     )
@@ -130,73 +124,87 @@ def build_server(auth_token: str | None = None) -> MCPServer:
             scope = housing_query.scope_note(conn)
             body["ok"] = True
             body["last_crawl"] = scope.get("last_crawl")
-            body["default_project"] = housing_query.default_project_name()
+            body["project_required"] = True
+            body["stale_hours"] = housing_query.stale_hours()
         finally:
             conn.close()
         return JSONResponse(body)
 
     @server.tool(
-        name="list_projects",
-        title="已入库楼盘",
+        name="search_projects",
+        title="搜索楼盘",
         description=(
-            "列出数据库里能查询的全部楼盘（备案名、推广名、在售/已售套数、参考均价）。"
-            "默认楼盘会标 is_default。想查天熠东方以外的盘时，先用它确认名称。"
+            "在本地库里按备案名、推广名或别名搜索工业园区楼盘。"
+            "对得上多个时返回候选：备案名、推广名、地址、开发商。不访问住建局，也不查园区以外。"
         ),
         structured_output=False,
     )
-    def list_projects() -> dict:
-        return _run(housing_query.list_projects)
+    def search_projects(query: str, district: str = "") -> dict:
+        """query 必填。只查本地库。"""
+        return _run(housing_query.search_projects, query, district)
+
+    @server.tool(
+        name="list_projects",
+        title="已入库楼盘",
+        description=(
+            "列出工业园区已入库的楼盘：备案名、推广名、地址、开发商、在售/已售，以及 coverage。"
+            "不包含园区以外的区。"
+        ),
+        structured_output=False,
+    )
+    def list_projects(district: str = "") -> dict:
+        """只返回工业园区。传入其他区会得到说明，而不是去查那个区。"""
+        return _run(housing_query.list_projects, district)
 
     @server.tool(
         name="project_sales_summary",
         title="楼盘销售概况",
         description=(
-            "当前房屋销售概况。默认是苏州工业园区天熠东方"
-            "（备案名天熠星湖雅苑，推广名象屿天熠东方）。"
-            "返回在售、已售/下架、参考单价、总价推算、近 7/30 天去化、分楼栋套数。"
-            "project 留空用默认盘；也可传其他楼盘的备案名或推广名。"
-            "没有网签、认购字段。"
+            "工业园区某个楼盘当前的住宅销售概况，读本地每日抓取的库。project 必填，没有默认楼盘。"
+            "返回在售、已售/下架、参考单价、近 7/30 天去化、分楼栋套数和 coverage。"
+            "多个楼盘都匹配时返回候选，不猜测。没有网签、认购字段。不会现场打开住建局。"
         ),
         structured_output=False,
     )
-    def project_sales_summary(project: str = "") -> dict:
-        """project: 楼盘名。留空则查询天熠东方。"""
-        return _run(housing_query.sales_summary, project)
+    def project_sales_summary(project: str, district: str = "") -> dict:
+        """project 必填。只查本地库。"""
+        return _run(housing_query.sales_summary, project, district)
 
     @server.tool(
         name="project_building_breakdown",
         title="分楼栋分户明细",
         description=(
-            "按楼栋列出可售/已售套数、参考单价，以及每一套的房号、面积、单价、状态。"
-            "默认楼盘是天熠东方。include_units 为 false 时只返回楼栋合计，不展开每一套。"
+            "工业园区某个楼盘按楼栋、分户的可售/已售、面积和参考单价。读本地库。project 必填。"
+            "include_units=false 时只返回楼栋合计。"
         ),
         structured_output=False,
     )
-    def project_building_breakdown(project: str = "", include_units: bool = True) -> dict:
-        """project 留空则查询天熠东方。include_units 为 false 时省略分户清单。"""
-        return _run(housing_query.building_breakdown, project, include_units)
+    def project_building_breakdown(
+        project: str, district: str = "", include_units: bool = True,
+    ) -> dict:
+        """project 必填。只查本地库。"""
+        return _run(housing_query.building_breakdown, project, district, include_units)
 
     @server.tool(
         name="project_sales_history",
         title="销售变化与快照对比",
         description=(
-            "某个日期区间内的可售存量（按天，取当天最后一次抓取），"
-            "以及「上一自然日最后一次抓取」和「区间内最后一次抓取」的可售套数差、"
-            "两次之间卖掉和新挂的房源。同一轮抓取会连写多条快照，不会拿它们互相比。"
-            "同时给出整个区间内记为已售、以及首次出现的房源。"
-            "日期格式 YYYY-MM-DD。两个都留空则从今天往前 30 天。默认楼盘是天熠东方。"
+            "工业园区某个楼盘在日期区间内的可售存量，以及上一自然日和最近一次本地抓取的套数差。"
+            "project 必填。日期 YYYY-MM-DD，留空则最近 30 天。只统计已经入库的房源，不访问住建局。"
         ),
         structured_output=False,
     )
-    def project_sales_history(project: str = "", date_from: str = "", date_to: str = "") -> dict:
-        """date_from / date_to 为 YYYY-MM-DD，留空则最近 30 天。project 留空则查询天熠东方。"""
-        return _run(housing_query.sales_history, project, date_from, date_to)
+    def project_sales_history(
+        project: str, district: str = "", date_from: str = "", date_to: str = "",
+    ) -> dict:
+        """project 必填。date_from / date_to 为 YYYY-MM-DD。只查本地库。"""
+        return _run(housing_query.sales_history, project, district, date_from, date_to)
 
     return server
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="苏州楼市 MCP（默认查询天熠东方）")
+    parser = argparse.ArgumentParser(description="苏州楼市 MCP（按项目名查询，无默认楼盘）")
     parser.add_argument(
         "--transport",
         choices=("stdio", "http"),

@@ -222,6 +222,19 @@ class TestProjectOf(unittest.TestCase):
             serve.project_of("苏州工业园区金鸡湖大道1327号凤起潮鸣苑48幢301"),
             "凤起潮鸣苑")
 
+    def test_wuzhong_street_then_project(self):
+        self.assertEqual(
+            serve.project_of("苏州吴中经济开发区郭巷街道尹山湖韵佳苑10幢203室"),
+            "尹山湖韵佳苑")
+
+    def test_gusu_address_without_district_prefix(self):
+        self.assertEqual(
+            serve.project_of("彩云里路501号平江观棠雅苑8幢101室"),
+            "平江观棠雅苑")
+
+    def test_project_name_without_street_number(self):
+        self.assertEqual(serve.project_of("狮山上璟轩3幢101室"), "狮山上璟轩")
+
 
 class TestAlias(unittest.TestCase):
     def test_known_alias_applied(self):

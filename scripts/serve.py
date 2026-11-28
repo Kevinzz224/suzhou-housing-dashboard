@@ -55,26 +55,47 @@ def parse_days(value, default=30):
     return d
 
 
-def project_of(location):
-    """从"苏州工业园区八达街108号天熠星湖雅苑2幢702"提取楼盘名。
+def _named(text):
+    """去掉楼栋号，留下含汉字的楼盘名。纯数字或空串返回空。"""
+    text = re.sub(r"^\d+", "", text or "")
+    text = re.sub(r"\d+$", "", text).strip()
+    if text and re.search(r"[\u4e00-\u9fa5A-Za-z]", text):
+        return text
+    return ""
 
-    坑：有些地址在「号」与「幢」之间**没有楼盘名**（如"万寿街168号3幢2402"，
-    那是老小区/自建房），旧实现会把门牌号当成楼盘名或返回空 -> 显示"未知"。
-    这里对这种情况回退到路名 + "（待补）"标注，而不是静默丢成"未知"。
+
+def project_of(location):
+    """从房屋坐落提取楼盘名。
+
+    园区常见「苏州工业园区八达街108号天熠星湖雅苑2幢702」。
+    其他区不一定写「苏州工业园区」，例如
+    「苏州吴中经济开发区郭巷街道尹山湖韵佳苑10幢203室」、
+    「彩云里路501号平江观棠雅苑8幢101室」。
+
+    「号」和「幢」之间没有楼盘名时（「万寿街168号3幢2402」）
+    回退到路名 + 「（待补）」，不静默丢成「未知」。
     """
     if not location:
         return "未知"
     head = location.split("幢")[0] if "幢" in location else location
-    m = re.match(r"^苏州工业园区(.*?号)(.*)$", head)
+    head = re.sub(r"室$", "", head).strip()
+    m = re.match(r"^(.*?号)(.*)$", head)
     if m:
-        head = m.group(2)                      # 取「号」之后的部分
-    head = re.sub(r"^\d+", "", head)            # 去掉纯数字楼栋号（如 "3"）
-    head = re.sub(r"\d+$", "", head).strip()    # 去掉尾部数字
-    if head and re.search(r"[\u4e00-\u9fa5A-Za-z]", head):
-        return head
-    # 号与幢之间无名称：用路名兜底，并标注待补
-    fb = re.match(r"^苏州工业园区(.*?)\d*号", location)
-    return (fb.group(1) + "（待补）") if fb else "未知"
+        name = _named(m.group(2))
+        if name:
+            return name
+        streets = re.findall(r"([\u4e00-\u9fa5]{2,})\d+号", head)
+        return (streets[-1] + "（待补）") if streets else "未知"
+    m = re.search(r"(?:街道|社区)(.+)$", head)
+    if m:
+        name = _named(m.group(1))
+        if name:
+            return name
+    name = _named(head)
+    if name:
+        return name
+    streets = re.findall(r"([\u4e00-\u9fa5]{2,})\d+号", location)
+    return (streets[-1] + "（待补）") if streets else "未知"
 
 
 def apply_alias(name, cfg_alias):
