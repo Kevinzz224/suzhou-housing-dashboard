@@ -2,9 +2,10 @@
 """测试 CI 工作流的「补跑守卫」逻辑（从 YAML 里抽脚本真跑）。
 
 为什么单独测：守卫决定"今天抓过就不抓"，一旦判错会
-  - 判成"没抓过"  -> 每次 cron 都重抓，一天 4 条快照，趋势被噪声污染
+  - 判成"没抓过"  -> 当天每次触发都重抓，多一条快照，趋势被噪声污染
   - 判成"抓过了"  -> 整天不抓，用户以为坏了（2026-10-17 真实发生过漏跑）
-所以必须覆盖：今天/昨天/空库/损坏库/跨日边界 五种情况。
+外部调度用 workflow_dispatch 且不传 inputs，FORCE 为空，必须与旧 schedule 一样走守卫。
+所以必须覆盖：今天/昨天/空库/损坏库/跨日边界，以及 force 为空/false/true。
 
 跑法: python tests/test_workflow_guard.py
 """
@@ -77,12 +78,18 @@ class TestWorkflowGuard(unittest.TestCase):
         c.commit()
         c.close()
 
-    def _run(self, force=False):
-        """模拟 workflow：脚本 stdout 追加到 $GITHUB_OUTPUT，返回 (rc, 输出, stderr)。"""
+    def _run(self, force=False, force_value=None):
+        """模拟 workflow：脚本 stdout 追加到 $GITHUB_OUTPUT，返回 (rc, 输出, stderr)。
+
+        force_value 用来复现 API 不传 inputs 时的空字符串，以及字面量 false。
+        不传时：force=True 写成 "true"，否则从环境里拿掉 FORCE（与 push / 旧 schedule 一样未设置）。
+        """
         outfile = os.path.join(self.tmp, "out.txt")
         open(outfile, "w").close()
         env = dict(os.environ)
-        if force:
+        if force_value is not None:
+            env["FORCE"] = force_value
+        elif force:
             env["FORCE"] = "true"
         else:
             env.pop("FORCE", None)
@@ -134,8 +141,8 @@ class TestWorkflowGuard(unittest.TestCase):
     def test_incomplete_same_day_crawl_must_rerun(self):
         """当天抓过但没抓全（fetched < dtot）必须重抓。
 
-        真实风险：09:07 那档抓一半崩了仍写快照，若守卫只看日期，
-        09:27/10:07/10:37 三档全部跳过 -> 当天数据永久缺页且不自愈。
+        真实风险：当天抓一半崩了仍写快照，若守卫只看日期，
+        之后的调度重试、push、不带 force 的手动触发全部跳过 -> 数据缺页且不自愈。
         """
         today = datetime.now(timezone.utc).astimezone(TZ8).strftime("%Y-%m-%d")
         self._seed(f"{today} 09:07:00", fetched=120, dtot=455)
@@ -161,6 +168,27 @@ class TestWorkflowGuard(unittest.TestCase):
         rc, out, err = self._run(force=True)
         self.assertIn("done=false", out, "force 应绕过「今天已抓」守卫")
         self.assertIn("force=True", err)
+
+    def test_empty_force_same_as_scheduled_run(self):
+        """workflow_dispatch 不传 inputs（FORCE 未设置或为空）必须走「今天已抓取」守卫。
+
+        外部调度每天 09:00 北京 POST dispatches，body 只有 ref=main。
+        GitHub 这时把 boolean input 留空或填成 false，都不能当成强制重抓。
+        """
+        today = datetime.now(timezone.utc).astimezone(TZ8).strftime("%Y-%m-%d")
+        y = (datetime.now(timezone.utc).astimezone(TZ8) - timedelta(days=1)).strftime("%Y-%m-%d")
+        blanks = (None, "", "   ", "false", "False", "FALSE", "0")
+        for raw in blanks:
+            self._seed(f"{today} 09:00:00", fetched=455, dtot=455)
+            kwargs = {} if raw is None else {"force_value": raw}
+            rc, out, err = self._run(**kwargs)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("done=true", out, f"FORCE={raw!r} 今天已抓过应跳过")
+            self.assertIn("force=False", err, f"FORCE={raw!r} 不能当成强制")
+
+            self._seed(f"{y} 09:00:00", fetched=455, dtot=455)
+            rc, out, err = self._run(**kwargs)
+            self.assertIn("done=false", out, f"FORCE={raw!r} 昨天的快照今天仍要抓")
 
     def test_empty_snapshots_table(self):
         c = sqlite3.connect(self.db)
@@ -279,27 +307,39 @@ class TestPushRetryBehavior(unittest.TestCase):
 
 
 class TestWorkflowConfig(unittest.TestCase):
-    """cron 配置本身的断言（避整点、多档冗余）。"""
+    """触发方式：不用 Actions cron，每日由外部 workflow_dispatch 在 09:00 北京触发。"""
 
     def setUp(self):
         self.src = open(WF, encoding="utf-8").read()
-        self.crons = re.findall(r"- cron:\s*'([^']+)'", self.src)
 
-    def test_has_multiple_retry_slots(self):
-        self.assertGreaterEqual(len(self.crons), 3,
-                                "单档 cron 会因 GitHub 丢弃而整日漏跑，至少 3 档")
+    def test_no_schedule_trigger(self):
+        """GitHub cron 迟到 6～9 小时，工作流里不能再留 schedule。"""
+        code = re.sub(r"(?m)^\s*#.*$", "", self.src)
+        self.assertNotIn("schedule:", code)
+        self.assertIsNone(re.search(r"(?m)^\s*- cron:", self.src),
+                          "不应再声明 cron 触发")
 
-    def test_avoids_top_of_hour(self):
-        """整点是全球最挤的时刻，GitHub 文档明确建议避开 :00。"""
-        for c in self.crons:
-            minute = c.split()[0]
-            self.assertNotEqual(minute, "0",
-                                f"cron {c!r} 落在整点，GitHub 高负载时更易被丢弃")
+    def test_workflow_dispatch_keeps_optional_force(self):
+        self.assertIn("workflow_dispatch:", self.src)
+        self.assertIn("force:", self.src)
+        self.assertIn("type: boolean", self.src)
+        self.assertIn("default: false", self.src)
+        self.assertIn("required: false", self.src)
 
-    def test_cron_is_utc_9am_beijing(self):
-        """北京 9:00 = UTC 1:00；至少有一档落在 1 点（09:xx 北京）。"""
-        hours = [int(c.split()[1]) for c in self.crons]
-        self.assertIn(1, hours, "缺少 UTC 1 点档（北京 9 点）")
+    def test_push_trigger_still_present(self):
+        self.assertRegex(self.src, r"(?m)^  push:\n")
+        self.assertIn("branches: [main]", self.src)
+        self.assertIn("'scripts/**'", self.src)
+        self.assertIn("'.github/workflows/**'", self.src)
+
+    def test_comments_document_external_0900_dispatch(self):
+        """注释要说明：外部 09:00 北京 workflow_dispatch，以及为什么不用 cron。"""
+        self.assertIn("09:00", self.src)
+        self.assertIn("workflow_dispatch", self.src)
+        self.assertIn("15:00", self.src)
+        self.assertIn("19:00", self.src)
+        self.assertIn("不传 inputs", self.src)
+        self.assertIn("今天已抓取", self.src)
 
     def test_guard_step_wired(self):
         self.assertIn("id: guard", self.src)
