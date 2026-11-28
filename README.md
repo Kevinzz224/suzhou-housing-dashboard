@@ -1,7 +1,13 @@
 # 苏州楼市在售看板 🏙️
 
 自动抓取苏州市区商品房销售网上管理系统（住建局）的**可售房源**数据，
-每日 9:00（北京时间）自动更新，纯静态页面，**零服务器、零费用、不依赖 AI**。
+每日 **09:00（北京时间）** 更新，纯静态页面，**零服务器、零费用、不依赖 AI**。
+
+每日运行不再使用 GitHub Actions 自带的 `schedule`：原先排在北京 09:07，
+实际经常晚 6～9 小时，拖到 15:00–19:00 才开跑。改由外部调度在 09:00 调用
+`workflow_dispatch`（`POST /repos/Kevinzz224/suzhou-housing-dashboard/actions/workflows/daily-crawl.yml/dispatches`，
+`ref=main`，不传 inputs）。不传 `force` 时与从前的定时任务一样走「今天已抓取」守卫；
+页面上的手动重抓才会带 `force=true`。
 
 ## 📱 手机看板
 

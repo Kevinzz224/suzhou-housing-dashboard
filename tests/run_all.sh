@@ -32,7 +32,7 @@ else
 fi
 
 echo
-echo "══════ 1.5/3 CI 工作流守卫（完整性判据 / force / 多档 cron）══════"
+echo "══════ 1.5/3 CI 工作流守卫（完整性判据 / force / 外部 09:00 调度）══════"
 python tests/test_workflow_guard.py > /tmp/guard_gate.log 2>&1
 GUARD_RC=$?
 tail -3 /tmp/guard_gate.log
