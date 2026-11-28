@@ -299,6 +299,7 @@ def init_db(path):
         ("snapshots", "alive", "INTEGER DEFAULT 0"),
         ("snapshots", "fetched", "INTEGER DEFAULT 0"),
         ("snapshots", "dtot", "INTEGER DEFAULT 0"),
+        ("snapshots", "note", "TEXT DEFAULT NULL"),
     ]:
         try:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")

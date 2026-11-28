@@ -14,6 +14,24 @@ tail -4 /tmp/unit_gate.log
 [ "$UNIT_RC" -eq 0 ] || { FAILED=1; echo "✗ 单元测试失败（rc=$UNIT_RC）"; tail -40 /tmp/unit_gate.log; }
 
 echo
+echo "══════ 1.2/3 楼盘查询（真实库）══════"
+python -m unittest tests.test_housing_query tests.test_live_lookup -v > /tmp/query_gate.log 2>&1
+QUERY_RC=$?
+tail -4 /tmp/query_gate.log
+[ "$QUERY_RC" -eq 0 ] || { FAILED=1; echo "✗ 楼盘查询测试失败（rc=$QUERY_RC）"; tail -40 /tmp/query_gate.log; }
+
+echo
+echo "══════ 1.3/3 MCP 服务器（需 requirements-mcp.txt）══════"
+if python -c "import mcp" >/dev/null 2>&1; then
+  python -m unittest tests.test_mcp_server -v > /tmp/mcp_gate.log 2>&1
+  MCP_RC=$?
+  tail -6 /tmp/mcp_gate.log
+  [ "$MCP_RC" -eq 0 ] || { FAILED=1; echo "✗ MCP 测试失败（rc=$MCP_RC）"; tail -40 /tmp/mcp_gate.log; }
+else
+  echo "未安装 mcp，跳过。pip install -r requirements-mcp.txt"
+fi
+
+echo
 echo "══════ 1.5/3 CI 工作流守卫（完整性判据 / force / 外部 09:00 调度）══════"
 python tests/test_workflow_guard.py > /tmp/guard_gate.log 2>&1
 GUARD_RC=$?

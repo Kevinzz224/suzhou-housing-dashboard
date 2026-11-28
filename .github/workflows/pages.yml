@@ -7,6 +7,9 @@ on:
       - 'web/**'
       - 'scripts/**'
       - 'tests/**'
+      - 'requirements-mcp.txt'
+      - 'Dockerfile'
+      - 'render.yaml'
       - '.github/workflows/pages.yml'
   workflow_run:
     # 抓取工作流完成后自动重新部署（让新数据立刻上线）
@@ -37,6 +40,14 @@ jobs:
 
       - name: 单元测试（纯函数 / 数据库 / 增量逻辑）
         run: python -m unittest discover -s tests -p 'test_unit.py' -v
+
+      - name: 楼盘查询（真实库，标准库，不依赖 MCP SDK）
+        run: python -m unittest tests.test_housing_query tests.test_live_lookup -v
+
+      - name: 安装 MCP SDK 并测试服务器
+        run: |
+          pip install --quiet -r requirements-mcp.txt
+          python -m unittest tests.test_mcp_server -v
 
       - name: 前端静态检查（JS 语法 / 订阅交互 / 视图切换）
         run: python tests/test_frontend_lint.py
